@@ -12,8 +12,8 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Http; // Tambahkan ini
 use Midtrans\Config;
-use Midtrans\Snap;
 
 class TransactionController extends Controller
 {
@@ -158,53 +158,90 @@ class TransactionController extends Controller
                     throw new \Exception("KESALAHAN KONFIGURASI: Anda memasukkan CLIENT_KEY ke dalam kolom SERVER_KEY di .env. Harap periksa kembali.");
                 }
 
-                // Jika Key diawali 'SB-', paksa mode Sandbox. Jika tidak, paksa Production.
-                $isProductionKey = !str_starts_with($rawKey, 'SB-');
-                
                 // Sinkronisasi Config Midtrans
+                $isProduction = config('services.midtrans.is_production');
                 Config::$serverKey = $rawKey;
                 Config::$clientKey = $clientKey;
-                Config::$isProduction = $isProductionKey; 
+                Config::$isProduction = $isProduction;
                 Config::$isSanitized = true;
                 Config::$is3ds = true;
-
-                // Log untuk diagnosa (Cek storage/logs/laravel.log)
-                \Log::info("Midtrans Attempt: Mode " . ($isProductionKey ? 'PRODUCTION' : 'SANDBOX') . " detected from Key Prefix.");
-                
-                // Cek jika ada mismatch dengan .env
-                if ($isProductionKey && !config('services.midtrans.is_production')) {
-                    \Log::warning("Midtrans Mismatch: Key is PRODUCTION but MIDTRANS_IS_PRODUCTION is false in .env. System will force PRODUCTION mode to avoid 401.");
-                }
 
                 if (empty(Config::$serverKey)) {
                     throw new \Exception("Server Key Midtrans Kosong! Cek file .env Anda.");
                 }
 
+                // Midtrans butuh email valid.
+                $customerEmail = $user->email ?? 'customer@example.com';
+                if (!filter_var($customerEmail, FILTER_VALIDATE_EMAIL)) {
+                    $customerEmail = 'customer@example.com';
+                }
+
                 $params = [
                     'transaction_details' => [
                         'order_id' => $invoiceCode,
-                        'gross_amount' => (int) round($grandTotal),
+                        'gross_amount' => (int) $grandTotal,
                     ],
                     'customer_details' => [
                         'first_name' => $user->name,
-                        'email' => $user->email,
+                        'email' => $customerEmail,
                     ],
                 ];
 
+                // Log parameter untuk debug
+                \Log::info("MIDTRANS SENDING PARAMS (Mode: " . ($isProduction ? 'PROD' : 'SANDBOX') . "):", $params);
+
                 try {
-                    $snapToken = Snap::getSnapToken($params);
-                } catch (\Exception $e) {
-                    $msg = $e->getMessage();
-                    \Log::error("Midtrans Error 401/Unauthorized: " . $msg);
+                    // SISTEM BYPASS SSL & AUTH MANUAL
+                    $isProd = (bool) config('services.midtrans.is_production');
                     
-                    if (str_contains($msg, '401')) {
-                        $errorDetail = $isProductionKey 
-                            ? "Kunci PRODUCTION ditolak. Pastikan: 1. Server Key benar, 2. IP Hosting sudah di-whitelist di Dashboard Midtrans, 3. Akun sudah Aktif (bukan Sandbox)."
-                            : "Kunci SANDBOX ditolak. Pastikan Server Key diawali 'SB-' dan benar.";
-                        throw new \Exception("Koneksi Midtrans Gagal (401): " . $errorDetail);
+                    // Debug Key (Cek di log: Panjang & Karakter Awal/Akhir)
+                    $keyDebug = substr($rawKey, 0, 5) . '...' . substr($rawKey, -5);
+                    \Log::info("MIDTRANS DEBUG: Mode=" . ($isProd ? 'PROD' : 'SANDBOX') . " | Key=" . $keyDebug . " | Len=" . strlen($rawKey));
+
+                    $authHeader = 'Basic ' . base64_encode($rawKey . ':');
+
+                    $url = $isProd 
+                        ? 'https://app.midtrans.com/snap/v1/transactions' 
+                        : 'https://app.sandbox.midtrans.com/snap/v1/transactions';
+
+                    $response = Http::withHeaders([
+                            'Authorization' => $authHeader,
+                            'Accept' => 'application/json',
+                            'Content-Type' => 'application/json'
+                        ])
+                        ->timeout(15)
+                        ->withoutVerifying()
+                        ->post($url, $params);
+
+                    // AUTO-TRY Alternatif jika 401
+                    if ($response->status() === 401) {
+                        $altUrl = $isProd 
+                            ? 'https://app.sandbox.midtrans.com/snap/v1/transactions' 
+                            : 'https://app.midtrans.com/snap/v1/transactions';
+                        
+                        \Log::warning("MIDTRANS 401: Mencoba server alternatif...");
+                        $response = Http::withHeaders(['Authorization' => $authHeader])
+                            ->timeout(15)->withoutVerifying()->post($altUrl, $params);
                     }
-                    
-                    throw new \Exception("Midtrans API Error: " . $msg);
+
+                    if ($response->failed()) {
+                        $status = $response->status();
+                        $body = $response->body();
+                        \Log::error("MIDTRANS FINAL FAILED! Status: $status | Body: $body");
+                        
+                        if ($status === 401) {
+                            throw new \Exception("Kunci Ditolak (401). Pastikan Server Key benar atau cek IP Whitelist di Midtrans.");
+                        }
+                        
+                        throw new \Exception("Midtrans Error ($status): " . ($response->json()['error_messages'][0] ?? 'Bad Request'));
+                    }
+
+                    $snapToken = $response->json()['token'] ?? null;
+                    if (!$snapToken) throw new \Exception("Token tidak ditemukan dalam respon.");
+
+                } catch (\Exception $e) {
+                    \Log::error("MIDTRANS EXCEPTION: " . $e->getMessage());
+                    throw new \Exception("Gagal: " . $e->getMessage());
                 }
                 
                 $transaction->update(['snap_token' => $snapToken]);

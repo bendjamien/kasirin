@@ -27,10 +27,15 @@ class AppServiceProvider extends ServiceProvider
         $loader->alias('Excel', \Maatwebsite\Excel\Facades\Excel::class);
         $loader->alias('Pdf', \Barryvdh\DomPDF\Facade\Pdf::class);
 
-        // Konfigurasi Global Midtrans
-        Config::$serverKey = trim((string) config('services.midtrans.server_key'));
-        Config::$isProduction = (bool) config('services.midtrans.is_production');
-        Config::$isSanitized = (bool) config('services.midtrans.is_sanitized');
-        Config::$is3ds = (bool) config('services.midtrans.is_3ds');
+        // GLOBAL FIX: SSL Certificate Bundle for XAMPP/Local
+        if (config('app.env') === 'local') {
+            $caPath = 'C:\xampp\php\extras\ssl\cacert.pem';
+            if (file_exists($caPath)) {
+                putenv("CURL_CA_BUNDLE=$caPath");
+                putenv("SSL_CERT_FILE=$caPath");
+                ini_set('curl.cainfo', $caPath);
+                ini_set('openssl.cafile', $caPath);
+            }
+        }
     }
 }

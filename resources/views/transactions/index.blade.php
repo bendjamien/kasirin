@@ -620,13 +620,5 @@
         }
 
         function formatRupiah(number) { return new Intl.NumberFormat('id-ID').format(Math.round(number)); }
-
-        const Toast = Swal.mixin({
-            toast: true,
-            position: 'top-end',
-            showConfirmButton: false,
-            timer: 2000,
-            timerProgressBar: true
-        });
     </script>
 </x-app-layout>
